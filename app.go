@@ -29,7 +29,7 @@ type SyslogLine struct {
 }
 
 type App struct {
-	Conn      quic.Connection
+	Conn      *quic.Conn
 	InputFile string
 	Hostname  string
 	Pid       int
