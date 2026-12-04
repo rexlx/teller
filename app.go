@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/hpcloud/tail"
@@ -35,25 +37,27 @@ type App struct {
 	Pid       int
 }
 
-func (a *App) TailAndProcess() {
-	// Config: Poll:true is useful for mounted filesystems, but can be high CPU.
-	// Adjusted to standard tailing from end of file.
+func (a *App) TailAndProcess(ctx context.Context) error {
 	t, err := tail.TailFile(a.InputFile, tail.Config{
 		Follow:   true,
 		ReOpen:   true,
-		Poll:     true,
+		Poll:     false,
 		Location: &tail.SeekInfo{Offset: 0, Whence: 2},
-		Logger:   tail.DiscardingLogger,
+		Logger:   log.New(os.Stderr, "[tail] ", log.LstdFlags),
 	})
 	if err != nil {
-		log.Fatalf("Error starting tail on %s: %v", a.InputFile, err)
+		return fmt.Errorf("error starting tail on %s: %w", a.InputFile, err)
 	}
+	defer func() {
+		_ = t.Stop()
+		t.Cleanup()
+	}()
 
-	// Open one stream for sending logs
-	stream, err := a.Conn.OpenStreamSync(context.Background())
+	streamCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	stream, err := a.Conn.OpenStreamSync(streamCtx)
+	cancel()
 	if err != nil {
-		log.Printf("Error opening QUIC stream: %v", err)
-		return
+		return fmt.Errorf("error opening QUIC stream: %w", err)
 	}
 	defer stream.Close()
 
@@ -62,30 +66,39 @@ func (a *App) TailAndProcess() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
+	writeWithDeadline := func(payload []byte) error {
+		if err := stream.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			return fmt.Errorf("failed setting write deadline: %w", err)
+		}
+		if _, err := stream.Write(payload); err != nil {
+			return fmt.Errorf("stream write failed: %w", err)
+		}
+		return nil
+	}
+
 	for {
 		select {
+		case <-ctx.Done():
+			log.Println("Shutdown signal received, closing stream...")
+			return nil
+
 		case line, ok := <-t.Lines:
-			var data []byte
 			if !ok {
-				log.Println("Tail channel closed, exiting.")
-				return
+				return fmt.Errorf("tail lines channel closed unexpectedly")
 			}
 			if line.Err != nil {
 				log.Printf("Tail error: %v", line.Err)
 				continue
 			}
+
 			trimmedLine := strings.TrimSpace(line.Text)
 			if len(trimmedLine) > 0 && trimmedLine[0] == '{' {
-				data = []byte(trimmedLine + "\n")
-				// Write raw JSON line to QUIC stream
-				_, err = stream.Write(data)
-				if err != nil {
-					log.Printf("Error writing JSON line to stream: %v", err)
-					return
+				if err := writeWithDeadline([]byte(trimmedLine + "\n")); err != nil {
+					return err
 				}
 				continue
 			}
-			// Prepare the log line
+
 			sl := SyslogLine{
 				Timestamp: time.Now().Format(time.RFC3339),
 				Hostname:  a.Hostname,
@@ -99,48 +112,37 @@ func (a *App) TailAndProcess() {
 				log.Printf("Error marshalling JSON: %v", err)
 				continue
 			}
-			data = append(data, '\n') // Append newline for server parsing
+			data = append(data, '\n')
 
-			// Write to QUIC stream
-			// Note: Your server implementation expects the whole JSON in one Read().
-			// If logs are huge, this might fragment and break the server parser.
-			_, err = stream.Write(data)
-			if err != nil {
-				log.Printf("Error writing to stream (server might be down): %v", err)
-				// In a robust app, you might try to reconnect here.
-				return
+			if err := writeWithDeadline(data); err != nil {
+				return err
 			}
 
 		case <-ticker.C:
-			// fmt.Println("Sending heartbeat...")
-			// Send the specific string your server looks for to ignore beats
-			_, err := stream.Write([]byte("|beat|\n"))
-			if err != nil {
-				log.Printf("Heartbeat failed: %v", err)
-				return
+			if err := writeWithDeadline([]byte("|beat|\n")); err != nil {
+				return fmt.Errorf("heartbeat failed: %w", err)
 			}
 		}
 	}
 }
 
-func (a *App) InitQUICConnection(addr string) error {
+func (a *App) InitQUICConnection(ctx context.Context, addr string) error {
 	tlsConf := &tls.Config{
 		InsecureSkipVerify: true, // Kept for your testing environment
 		NextProtos:         []string{"rider-protocol"},
 	}
 
-	// Using KeepAlive so the connection doesn't die silently
 	quicConf := &quic.Config{
 		KeepAlivePeriod: 10 * time.Second,
 		MaxIdleTimeout:  1 * time.Minute,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	conn, err := quic.DialAddr(ctx, addr, tlsConf, quicConf)
+	conn, err := quic.DialAddr(dialCtx, addr, tlsConf, quicConf)
 	if err != nil {
-		return fmt.Errorf("error dialing QUIC: %v", err)
+		return fmt.Errorf("error dialing QUIC: %w", err)
 	}
 	a.Conn = conn
 	return nil
@@ -149,6 +151,9 @@ func (a *App) InitQUICConnection(addr string) error {
 func main() {
 	flag.Parse()
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	hostname, _ := os.Hostname()
 	app := &App{
 		InputFile: *filePath,
@@ -156,12 +161,40 @@ func main() {
 		Pid:       os.Getpid(),
 	}
 
-	log.Printf("Connecting to QUIC server at %s...", *serverAddr)
-	if err := app.InitQUICConnection(*serverAddr); err != nil {
-		log.Fatalf("Failed to initialize QUIC connection: %v", err)
-	}
-	defer app.Conn.CloseWithError(0, "client exiting")
+	for {
+		if ctx.Err() != nil {
+			log.Println("Exiting teller.")
+			return
+		}
 
-	log.Printf("Tailing file: %s", app.InputFile)
-	app.TailAndProcess()
+		log.Printf("Connecting to QUIC server at %s...", *serverAddr)
+		if err := app.InitQUICConnection(ctx, *serverAddr); err != nil {
+			log.Printf("Failed to initialize QUIC connection: %v (retrying in 5s)", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+				continue
+			}
+		}
+
+		log.Printf("Tailing file: %s", app.InputFile)
+		err := app.TailAndProcess(ctx)
+		_ = app.Conn.CloseWithError(0, "session ended")
+
+		if ctx.Err() != nil {
+			log.Println("Clean shutdown complete.")
+			return
+		}
+
+		if err != nil {
+			log.Printf("Session interrupted: %v (reconnecting in 3s)", err)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
 }
